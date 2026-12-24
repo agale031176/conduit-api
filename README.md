@@ -45,22 +45,19 @@ The API will be available at `http://127.0.0.1:8000/`.
 
 ## Create a user
 
-Create an administrator:
+Create a tenant and an administrator user for local testing:
 
 ```bash
-python manage.py createsuperuser
+python manage.py create_dev_user --password "change-me"
 ```
 
-Or create a normal Django user through Django shell:
+This creates the `Dev Tenant` tenant and the `dev` user with the `admin` role.
+Override the defaults with `--tenant`, `--username`, `--email`, and `--role`
+(`admin` or `member`). If the user already exists, the command leaves it
+unchanged.
 
-```bash
-python manage.py shell
-```
-
-```python
-from django.contrib.auth.models import User
-User.objects.create_user(username="alice", email="alice@example.com", password="change-me")
-```
+Users belong to a tenant, so `createsuperuser` is not supported; use
+`create_dev_user` instead.
 
 ## Authentication API
 

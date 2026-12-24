@@ -3,6 +3,8 @@ from django.core.cache import cache
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.accounts.models import Tenant
+
 LOGIN_URL = "/api/auth/login/"
 REFRESH_URL = "/api/auth/token/refresh/"
 LOGOUT_URL = "/api/auth/logout/"
@@ -16,9 +18,14 @@ def clear_throttle_cache():
 
 
 @pytest.fixture
-def user(django_user_model):
+def tenant():
+    return Tenant.objects.create(name="Acme")
+
+
+@pytest.fixture
+def user(django_user_model, tenant):
     return django_user_model.objects.create_user(
-        username="alice", email="alice@example.com", password=PASSWORD
+        username="alice", email="alice@example.com", password=PASSWORD, tenant=tenant
     )
 
 
@@ -48,8 +55,10 @@ def test_wrong_password_and_unknown_user_return_same_generic_401(api_client, use
     assert wrong_password.data == unknown_user.data
 
 
-def test_login_preserves_password_whitespace(api_client, django_user_model):
-    django_user_model.objects.create_user(username="alice", password=" secret ")
+def test_login_preserves_password_whitespace(api_client, django_user_model, tenant):
+    django_user_model.objects.create_user(
+        username="alice", password=" secret ", tenant=tenant
+    )
 
     assert login(api_client, password=" secret ").status_code == 200
     assert login(api_client, password="secret").status_code == 401
@@ -107,9 +116,11 @@ def test_logout_rejects_missing_or_invalid_refresh(api_client, user):
 
 
 def test_logout_rejects_refresh_token_owned_by_another_user(
-    api_client, user, django_user_model
+    api_client, user, django_user_model, tenant
 ):
-    django_user_model.objects.create_user(username="bob", password=PASSWORD)
+    django_user_model.objects.create_user(
+        username="bob", password=PASSWORD, tenant=tenant
+    )
     bobs_refresh = login(api_client, username="bob").data["refresh"]
     alices_tokens = login(api_client).data
     api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {alices_tokens['access']}")
