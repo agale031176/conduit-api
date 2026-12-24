@@ -62,6 +62,29 @@ from django.contrib.auth.models import User
 User.objects.create_user(username="alice", email="alice@example.com", password="change-me")
 ```
 
+## Authentication API
+
+All endpoints accept JSON. Obtain a token pair with
+`POST /api/auth/login/` and `{"username": "alice", "password": "..."}`.
+Send the access token as `Authorization: Bearer <access>` for protected
+endpoints (`me` and `logout`):
+
+- `GET /api/auth/me/` returns the user's `id`, `username`, and `email`.
+- `POST /api/auth/token/refresh/` with `{"refresh": "<refresh>"}` returns a new
+  access and refresh token. The previous refresh token is blacklisted.
+- `POST /api/auth/logout/` with the bearer access token and
+  `{"refresh": "<refresh>"}` blacklists that user's refresh token and returns
+  HTTP 204. Existing access tokens remain valid until they expire.
+
+The defaults are a 15-minute access token, a one-day refresh token, and five
+login attempts per minute per IP. Override these using
+`JWT_ACCESS_TOKEN_LIFETIME_MINUTES`, `JWT_REFRESH_TOKEN_LIFETIME_DAYS`, and
+`LOGIN_THROTTLE_RATE` respectively. The default local-memory cache makes the
+login throttle per process; configure a shared cache for multi-process
+deployments. DRF throttling is approximate and is not a substitute for
+dedicated brute-force protection. Run migrations after installing dependencies
+to create the refresh-token blacklist tables.
+
 ## Tests
 
 Tests use an in-memory SQLite database:
