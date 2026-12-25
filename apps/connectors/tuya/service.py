@@ -1,3 +1,4 @@
+import logging
 from datetime import timedelta
 
 from django.utils import timezone
@@ -6,6 +7,8 @@ from apps.connectors.models import DeadLetter
 from apps.connectors.tuya.client import TuyaClient
 from apps.connectors.tuya.errors import TuyaError
 from apps.devices.models import Device
+
+logger = logging.getLogger(__name__)
 
 SWITCH_CATEGORIES = {"kg", "cz"}
 TOKEN_REFRESH_MARGIN = timedelta(seconds=60)
@@ -97,7 +100,6 @@ def set_switch_state(device, on, client=None):
     try:
         access_token = valid_access_token(link, client)
         client.send_commands(access_token, device.external_id, commands)
-        status = client.get_device_status(access_token, device.external_id) or []
     except TuyaError as exc:
         _record_dead_letter(
             link,
@@ -107,6 +109,17 @@ def set_switch_state(device, on, client=None):
             exc,
         )
         raise
+
+    # The vendor accepted the command, so a failed readback must not dead-letter it.
+    try:
+        status = client.get_device_status(access_token, device.external_id) or []
+    except TuyaError:
+        logger.warning(
+            "Status readback failed after accepted command for device %s",
+            device.external_id,
+            exc_info=True,
+        )
+        status = []
 
     state = next(
         (s.get("value") for s in status if s.get("code") == device.switch_code), None

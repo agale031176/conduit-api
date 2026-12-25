@@ -1,4 +1,7 @@
+import json
+import random
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -186,6 +189,25 @@ def test_sync_discovers_only_switch_devices(auth_client, link, tuya_calls):
     assert device.is_on is True
 
 
+def test_failed_readback_after_accepted_command_is_not_dead_lettered(
+    auth_client, switch_device, tuya_calls
+):
+    tuya_calls.routes[("POST", "/v1.0/devices/dev-1/commands")] = ok(True)
+    tuya_calls.routes[("GET", "/v1.0/devices/dev-1/status")] = [
+        FakeResponse(503),
+        FakeResponse(503),
+        FakeResponse(503),
+    ]
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_on"] is True
+    assert not DeadLetter.objects.exists()
+
+
 def test_command_returns_resulting_state(auth_client, switch_device, tuya_calls):
     tuya_calls.routes[("POST", "/v1.0/devices/dev-1/commands")] = ok(True)
     tuya_calls.routes[("GET", "/v1.0/devices/dev-1/status")] = ok(
@@ -344,3 +366,66 @@ def test_other_tenant_cannot_command_device(api_client, switch_device, tuya_call
 
     assert response.status_code == 404
     assert tuya_calls.log == []
+
+
+class FlakyVendor:
+    """Fake Tuya HTTP endpoint that fails about half of all calls.
+
+    Failures are a mix of timeouts and 5xx responses drawn from a seeded RNG,
+    so every run is repeatable and needs no vendor credentials.
+    """
+
+    def __init__(self, seed, failure_rate=0.5):
+        self.rng = random.Random(seed)
+        self.failure_rate = failure_rate
+        self.switch_on = False
+        self.calls = 0
+        self.failures = 0
+
+    def __call__(self, method, url, **kwargs):
+        self.calls += 1
+        if self.rng.random() < self.failure_rate:
+            self.failures += 1
+            if self.rng.random() < 0.5:
+                raise requests.Timeout("simulated timeout")
+            return FakeResponse(self.rng.choice([500, 502, 503]))
+
+        path = urlsplit(url).path
+        if (method, path) == ("POST", "/v1.0/devices/dev-1/commands"):
+            command = json.loads(kwargs["data"])["commands"][0]
+            self.switch_on = command["value"]
+            return ok(True)
+        if (method, path) == ("GET", "/v1.0/devices/dev-1/status"):
+            return ok([{"code": "switch_1", "value": self.switch_on}])
+        raise AssertionError(f"unexpected Tuya call {method} {path}")
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_commands_end_terminal_under_vendor_failures(
+    auth_client, switch_device, monkeypatch, seed
+):
+    command_count = 100
+    vendor = FlakyVendor(seed=seed)
+    monkeypatch.setattr(tuya_client.requests, "request", vendor)
+    last_successful_on = False
+    statuses = []
+
+    for index in range(command_count):
+        on = index % 2 == 0
+        response = auth_client.post(
+            f"{DEVICES_URL}{switch_device.pk}/command/", {"on": on}, format="json"
+        )
+        statuses.append(response.status_code)
+        if response.status_code == 200:
+            last_successful_on = on
+
+    switch_device.refresh_from_db()
+    dead_letters = DeadLetter.objects.filter(operation="set_switch_state")
+
+    assert set(statuses) <= {200, 502}
+    assert dead_letters.count() == statuses.count(502)
+    assert 0 < dead_letters.count() < command_count
+    assert vendor.failures > 0
+    assert vendor.calls > command_count
+    assert switch_device.is_on == last_successful_on
+    assert vendor.switch_on == last_successful_on
