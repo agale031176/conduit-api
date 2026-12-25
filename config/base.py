@@ -58,6 +58,9 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt",
     "rest_framework_simplejwt.token_blacklist",
     "apps.accounts",
+    "apps.connectors",
+    "apps.devices",
+    "apps.integrations",
 ]
 
 AUTH_USER_MODEL = "accounts.User"
@@ -172,6 +175,17 @@ REST_FRAMEWORK = {
         "login": env("LOGIN_THROTTLE_RATE", default="5/minute"),
     },
 }
+
+# Provider credentials are Fernet-encrypted with CREDENTIAL_ENCRYPTION_KEY,
+# generated via cryptography.fernet.Fernet.generate_key().
+CREDENTIAL_ENCRYPTION_KEY = env("CREDENTIAL_ENCRYPTION_KEY", default="")
+TUYA_CLIENT_ID = env("TUYA_CLIENT_ID", default="")
+TUYA_CLIENT_SECRET = env("TUYA_CLIENT_SECRET", default="")
+TUYA_API_BASE_URL = env("TUYA_API_BASE_URL", default="https://openapi.tuyaeu.com")
+TUYA_AUTHORIZE_URL = env("TUYA_AUTHORIZE_URL", default="")
+TUYA_OAUTH_REDIRECT_URI = env("TUYA_OAUTH_REDIRECT_URI", default="")
+TUYA_REQUEST_TIMEOUT_SECONDS = env.float("TUYA_REQUEST_TIMEOUT_SECONDS", default=10)
+TUYA_MAX_ATTEMPTS = env.int("TUYA_MAX_ATTEMPTS", default=3)
 
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(

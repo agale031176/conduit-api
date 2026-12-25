@@ -1,0 +1,117 @@
+from datetime import timedelta
+
+from django.utils import timezone
+
+from apps.connectors.models import DeadLetter
+from apps.connectors.tuya.client import TuyaClient
+from apps.connectors.tuya.errors import TuyaError
+from apps.devices.models import Device
+
+SWITCH_CATEGORIES = {"kg", "cz"}
+TOKEN_REFRESH_MARGIN = timedelta(seconds=60)
+
+
+def _record_dead_letter(link, operation, target, payload, exc):
+    DeadLetter.objects.create(
+        tenant=link.tenant,
+        provider=link.provider,
+        operation=operation,
+        target=target,
+        payload=payload,
+        error_code=str(exc.code or type(exc).__name__),
+        error_message=exc.message,
+    )
+
+
+def valid_access_token(link, client=None):
+    client = client or TuyaClient()
+    if link.access_token_expires_at - timezone.now() > TOKEN_REFRESH_MARGIN:
+        return link.get_access_token()
+
+    result = client.refresh_token(link.get_refresh_token())
+    link.set_tokens(
+        access_token=result["access_token"],
+        refresh_token=result["refresh_token"],
+        expires_at=timezone.now() + timedelta(seconds=result["expire_time"]),
+    )
+    link.save(
+        update_fields=[
+            "access_token_encrypted",
+            "refresh_token_encrypted",
+            "access_token_expires_at",
+            "updated_at",
+        ]
+    )
+    return link.get_access_token()
+
+
+def _switch_code(status_list):
+    codes = [item.get("code", "") for item in status_list or []]
+    for code in codes:
+        if code == "switch" or (code.startswith("switch_") and code[7:].isdigit()):
+            return code
+    return None
+
+
+def sync_devices(link, client=None):
+    """Discover Tuya switch devices for a link and upsert Device rows."""
+    client = client or TuyaClient()
+    try:
+        access_token = valid_access_token(link, client)
+        devices = client.list_user_devices(access_token, link.external_user_id) or []
+        synced = []
+        for raw in devices:
+            if raw.get("category") not in SWITCH_CATEGORIES:
+                continue
+            status = client.get_device_status(access_token, raw["id"]) or []
+            switch_code = _switch_code(status)
+            if switch_code is None:
+                continue
+            is_on = next(
+                (s.get("value") for s in status if s.get("code") == switch_code), None
+            )
+            device, _ = Device.objects.update_or_create(
+                provider_link=link,
+                external_id=raw["id"],
+                defaults={
+                    "name": raw.get("name", "")[:255],
+                    "category": raw["category"],
+                    "switch_code": switch_code,
+                    "is_online": bool(raw.get("online", False)),
+                    "is_on": bool(is_on) if is_on is not None else None,
+                    "last_synced_at": timezone.now(),
+                },
+            )
+            synced.append(device)
+        return synced
+    except TuyaError as exc:
+        _record_dead_letter(link, "sync_devices", link.external_user_id, {}, exc)
+        raise
+
+
+def set_switch_state(device, on, client=None):
+    """Send an on/off command and return the device with its resulting state."""
+    client = client or TuyaClient()
+    link = device.provider_link
+    commands = [{"code": device.switch_code, "value": bool(on)}]
+    try:
+        access_token = valid_access_token(link, client)
+        client.send_commands(access_token, device.external_id, commands)
+        status = client.get_device_status(access_token, device.external_id) or []
+    except TuyaError as exc:
+        _record_dead_letter(
+            link,
+            "set_switch_state",
+            device.external_id,
+            {"on": bool(on)},
+            exc,
+        )
+        raise
+
+    state = next(
+        (s.get("value") for s in status if s.get("code") == device.switch_code), None
+    )
+    device.is_on = bool(state) if state is not None else bool(on)
+    device.last_synced_at = timezone.now()
+    device.save(update_fields=["is_on", "last_synced_at"])
+    return device

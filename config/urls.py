@@ -28,4 +28,6 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("health/", health),
     path("api/auth/", include("apps.accounts.urls")),
+    path("api/integrations/", include("apps.integrations.urls")),
+    path("api/devices/", include("apps.devices.urls")),
 ]

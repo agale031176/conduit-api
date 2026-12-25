@@ -82,6 +82,34 @@ deployments. DRF throttling is approximate and is not a substitute for
 dedicated brute-force protection. Run migrations after installing dependencies
 to create the refresh-token blacklist tables.
 
+## Tuya connector
+
+Tuya linking requires `CREDENTIAL_ENCRYPTION_KEY`, `TUYA_CLIENT_ID`,
+`TUYA_CLIENT_SECRET`, `TUYA_AUTHORIZE_URL`, and `TUYA_OAUTH_REDIRECT_URI`.
+Access and refresh tokens are Fernet-encrypted before they are stored in
+`ProviderLink`. Tuya requests are retried inline (`TUYA_MAX_ATTEMPTS` attempts
+with exponential backoff) for timeouts, network errors, and 5xx responses.
+Permanent failures and exhausted retries are written to the `DeadLetter` table.
+
+- `GET /api/integrations/tuya/authorize/` returns the Tuya `authorize_url`
+  with a signed `state` that identifies the tenant.
+- `GET /api/integrations/tuya/callback/?code=...&state=...` exchanges the code
+  and stores the link. This endpoint is called by Tuya, not by the client.
+- `POST /api/integrations/tuya/sync/` discovers switch devices (categories `kg`
+  and `cz`) and upserts `Device` rows.
+- `GET /api/devices/` lists the tenant's devices.
+- `POST /api/devices/<id>/command/` with `{"on": true|false}` sends the command
+  and returns the device with its resulting state. A Tuya auth failure returns
+  409, and other provider failures return 502.
+
+Device commands are routed by the device's provider through the registry in
+`apps/connectors/providers.py`. A new provider implements the `DeviceProvider`
+switch interface and registers an adapter there; provider failures use
+`ProviderError` or `ProviderAuthenticationError`. This interface currently
+supports switch on/off only.
+
+Tests mock Tuya HTTP calls and need no live credentials.
+
 ## Tests
 
 Tests use an in-memory SQLite database:

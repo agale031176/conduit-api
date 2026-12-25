@@ -1,0 +1,346 @@
+from datetime import timedelta
+
+import pytest
+import requests
+from cryptography.fernet import Fernet
+from django.contrib.auth import get_user_model
+from django.core import signing
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from apps.accounts.models import Tenant
+from apps.connectors.errors import ProviderAuthenticationError, ProviderError
+from apps.connectors.models import DeadLetter
+from apps.connectors.providers import DEVICE_PROVIDERS
+from apps.connectors.tuya import client as tuya_client
+from apps.devices.models import Device
+from apps.integrations.models import ProviderLink
+from apps.integrations.oauth import build_state
+
+pytestmark = pytest.mark.django_db
+
+CALLBACK_URL = "/api/integrations/tuya/callback/"
+SYNC_URL = "/api/integrations/tuya/sync/"
+DEVICES_URL = "/api/devices/"
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no body")
+        return self._payload
+
+
+def ok(result):
+    return FakeResponse(200, {"success": True, "result": result})
+
+
+@pytest.fixture
+def tenant():
+    return Tenant.objects.create(name="Acme")
+
+
+@pytest.fixture
+def user(django_user_model, tenant):
+    return django_user_model.objects.create_user(
+        username="alice", password="x", tenant=tenant
+    )
+
+
+@pytest.fixture
+def api_client():
+    return APIClient()
+
+
+@pytest.fixture(autouse=True)
+def tuya_settings(settings, monkeypatch):
+    settings.CREDENTIAL_ENCRYPTION_KEY = Fernet.generate_key().decode()
+    settings.TUYA_CLIENT_ID = "client-id"
+    settings.TUYA_CLIENT_SECRET = "client-secret"
+    settings.TUYA_AUTHORIZE_URL = "https://auth.example.com/authorize"
+    settings.TUYA_OAUTH_REDIRECT_URI = "https://app.example.com/callback"
+    settings.TUYA_MAX_ATTEMPTS = 3
+    monkeypatch.setattr(tuya_client.time, "sleep", lambda _seconds: None)
+
+
+@pytest.fixture
+def tuya_calls(monkeypatch):
+    """Route mocked Tuya HTTP calls by (method, path). Tests fill `routes`."""
+
+    class Calls:
+        routes = {}
+        log = []
+
+        def __call__(self, method, url, **kwargs):
+            path = url.split("://", 1)[1].split("/", 1)[1]
+            path = "/" + path.split("?", 1)[0]
+            self.log.append((method, path, kwargs))
+            handler = self.routes[(method, path)]
+            if isinstance(handler, list):
+                handler = handler.pop(0)
+            if isinstance(handler, Exception):
+                raise handler
+            return handler
+
+    calls = Calls()
+    monkeypatch.setattr(tuya_client.requests, "request", calls)
+    return calls
+
+
+@pytest.fixture
+def auth_client(api_client, user):
+    api_client.force_authenticate(user=user)
+    return api_client
+
+
+@pytest.fixture
+def link(tenant):
+    link = ProviderLink(
+        tenant=tenant,
+        provider=ProviderLink.Provider.TUYA,
+        external_user_id="uid-1",
+        access_token_expires_at=timezone.now() + timedelta(hours=1),
+    )
+    link.set_tokens(
+        access_token="access-1",
+        refresh_token="refresh-1",
+        expires_at=timezone.now() + timedelta(hours=1),
+    )
+    link.save()
+    return link
+
+
+@pytest.fixture
+def switch_device(link):
+    return Device.objects.create(
+        provider_link=link,
+        external_id="dev-1",
+        name="Lamp",
+        category="cz",
+        switch_code="switch_1",
+        is_online=True,
+        is_on=False,
+    )
+
+
+def test_callback_stores_tokens_encrypted(tenant, tuya_calls):
+    tuya_calls.routes[("GET", "/v1.0/token")] = ok(
+        {
+            "uid": "uid-1",
+            "access_token": "plain-access",
+            "refresh_token": "plain-refresh",
+            "expire_time": 7200,
+        }
+    )
+    response = APIClient().get(
+        CALLBACK_URL, {"code": "abc", "state": build_state(tenant.id)}
+    )
+
+    assert response.status_code == 201
+    link = ProviderLink.objects.get(tenant=tenant)
+    assert "plain-access" not in link.access_token_encrypted
+    assert "plain-refresh" not in link.refresh_token_encrypted
+    assert link.get_access_token() == "plain-access"
+    assert link.get_refresh_token() == "plain-refresh"
+
+
+def test_callback_rejects_tampered_state(tenant, tuya_calls):
+    state = build_state(tenant.id) + "tampered"
+    response = APIClient().get(CALLBACK_URL, {"code": "abc", "state": state})
+
+    assert response.status_code == 400
+    assert not ProviderLink.objects.exists()
+    assert tuya_calls.log == []
+
+
+def test_callback_rejects_state_signed_with_other_salt(tenant, tuya_calls):
+    state = signing.dumps({"tenant_id": tenant.id}, salt="other")
+    response = APIClient().get(CALLBACK_URL, {"code": "abc", "state": state})
+
+    assert response.status_code == 400
+    assert tuya_calls.log == []
+
+
+def test_sync_discovers_only_switch_devices(auth_client, link, tuya_calls):
+    tuya_calls.routes[("GET", "/v1.0/users/uid-1/devices")] = ok(
+        [
+            {"id": "plug", "name": "Plug", "category": "cz", "online": True},
+            {"id": "bulb", "name": "Bulb", "category": "dj", "online": True},
+        ]
+    )
+    tuya_calls.routes[("GET", "/v1.0/devices/plug/status")] = ok(
+        [{"code": "switch_1", "value": True}]
+    )
+
+    response = auth_client.post(SYNC_URL)
+
+    assert response.status_code == 200
+    assert response.json() == {"synced": 1}
+    device = Device.objects.get(provider_link=link)
+    assert device.external_id == "plug"
+    assert device.switch_code == "switch_1"
+    assert device.is_on is True
+
+
+def test_command_returns_resulting_state(auth_client, switch_device, tuya_calls):
+    tuya_calls.routes[("POST", "/v1.0/devices/dev-1/commands")] = ok(True)
+    tuya_calls.routes[("GET", "/v1.0/devices/dev-1/status")] = ok(
+        [{"code": "switch_1", "value": True}]
+    )
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_on"] is True
+    command_call = next(c for c in tuya_calls.log if c[0] == "POST")
+    assert b'"value":true' in command_call[2]["data"].encode()
+
+
+def test_command_dispatches_to_device_provider(
+    auth_client, switch_device, tuya_calls, monkeypatch
+):
+    class OtherProvider:
+        def set_switch_state(self, device, on):
+            assert device.pk == switch_device.pk
+            device.is_on = on
+            return device
+
+    switch_device.provider_link.provider = "other"
+    switch_device.provider_link.save(update_fields=["provider"])
+    monkeypatch.setitem(DEVICE_PROVIDERS, "other", OtherProvider())
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_on"] is True
+    assert tuya_calls.log == []
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [(ProviderAuthenticationError("relink"), 409), (ProviderError("failed"), 502)],
+)
+def test_other_provider_errors_are_handled(
+    auth_client, switch_device, monkeypatch, error, expected_status
+):
+    class OtherProvider:
+        def set_switch_state(self, device, on):
+            raise error
+
+    switch_device.provider_link.provider = "other"
+    switch_device.provider_link.save(update_fields=["provider"])
+    monkeypatch.setitem(DEVICE_PROVIDERS, "other", OtherProvider())
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == expected_status
+
+
+def test_unknown_device_provider_is_reported(auth_client, switch_device, caplog):
+    switch_device.provider_link.provider = "unknown"
+    switch_device.provider_link.save(update_fields=["provider"])
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 502
+    assert "No device provider registered for 'unknown'" in caplog.text
+
+
+def test_server_errors_retry_then_dead_letter(auth_client, switch_device, tuya_calls):
+    tuya_calls.routes[("POST", "/v1.0/devices/dev-1/commands")] = [
+        FakeResponse(503),
+        FakeResponse(500),
+        FakeResponse(502),
+    ]
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 502
+    assert len([c for c in tuya_calls.log if c[0] == "POST"]) == 3
+    dead_letter = DeadLetter.objects.get()
+    assert dead_letter.operation == "set_switch_state"
+    assert dead_letter.target == "dev-1"
+    assert dead_letter.payload == {"on": True}
+
+
+def test_timeout_is_retried_then_succeeds(auth_client, switch_device, tuya_calls):
+    tuya_calls.routes[("POST", "/v1.0/devices/dev-1/commands")] = [
+        requests.Timeout("slow"),
+        ok(True),
+    ]
+    tuya_calls.routes[("GET", "/v1.0/devices/dev-1/status")] = ok(
+        [{"code": "switch_1", "value": False}]
+    )
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": False}, format="json"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_on"] is False
+    assert len([c for c in tuya_calls.log if c[0] == "POST"]) == 2
+
+
+def test_auth_failure_is_not_retried_and_returns_409(
+    auth_client, switch_device, tuya_calls
+):
+    tuya_calls.routes[("POST", "/v1.0/devices/dev-1/commands")] = FakeResponse(401)
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 409
+    assert len([c for c in tuya_calls.log if c[0] == "POST"]) == 1
+    assert DeadLetter.objects.filter(operation="set_switch_state").exists()
+
+
+def test_expired_access_token_is_refreshed(
+    auth_client, link, switch_device, tuya_calls
+):
+    link.access_token_expires_at = timezone.now() - timedelta(minutes=1)
+    link.save(update_fields=["access_token_expires_at"])
+    tuya_calls.routes[("GET", "/v1.0/token/refresh-1")] = ok(
+        {"access_token": "access-2", "refresh_token": "refresh-2", "expire_time": 7200}
+    )
+    tuya_calls.routes[("POST", "/v1.0/devices/dev-1/commands")] = ok(True)
+    tuya_calls.routes[("GET", "/v1.0/devices/dev-1/status")] = ok(
+        [{"code": "switch_1", "value": True}]
+    )
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 200
+    link.refresh_from_db()
+    assert link.get_access_token() == "access-2"
+    assert link.get_refresh_token() == "refresh-2"
+
+
+def test_other_tenant_cannot_command_device(api_client, switch_device, tuya_calls):
+    intruder = get_user_model().objects.create_user(
+        username="mallory", password="x", tenant=Tenant.objects.create(name="Other")
+    )
+    api_client.force_authenticate(user=intruder)
+
+    response = api_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 404
+    assert tuya_calls.log == []
