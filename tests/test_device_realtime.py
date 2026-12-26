@@ -19,6 +19,7 @@ from apps.connectors.tuya.service import set_switch_state
 from apps.devices.models import Device
 from apps.devices.realtime import tenant_group_name
 from apps.devices.routing import websocket_urlpatterns
+from apps.devices.services import soft_delete_device
 from apps.integrations.models import ProviderLink
 
 DEVICES_URL = "/api/devices/"
@@ -104,6 +105,19 @@ def test_device_list_last_sync_returns_only_devices_changed_since():
 
     assert response.status_code == 200
     assert [d["external_id"] for d in response.json()] == ["dev-changed"]
+
+
+@pytest.mark.django_db
+def test_soft_delete_keeps_row_and_bumps_updated_at():
+    _, device = create_tenant_with_device("acme", "dev-1")
+    set_updated_at(device, timezone.now() - timedelta(hours=1))
+    before = Device.objects.get(pk=device.pk).updated_at
+
+    soft_delete_device(device)
+
+    stored = Device.objects.get(pk=device.pk)
+    assert stored.deleted_at is not None
+    assert stored.updated_at > before
 
 
 @pytest.mark.django_db

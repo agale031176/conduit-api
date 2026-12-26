@@ -16,6 +16,8 @@ class Device(models.Model):
     is_online = models.BooleanField(default=False)
     is_on = models.BooleanField(default=False)
     last_synced_at = models.DateTimeField(null=True, blank=True)
+    # Soft delete: the row stays so reconnecting clients learn about the removal.
+    deleted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     # Changes are detected by this timestamp, so writers that use
     # save(update_fields=...) must include "updated_at".
