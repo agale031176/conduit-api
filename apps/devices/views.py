@@ -1,5 +1,6 @@
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -9,6 +10,7 @@ from apps.connectors.errors import ProviderError
 from apps.connectors.providers import get_device_provider
 
 from .models import Device
+from .queries import devices_for_tenant, parse_last_sync
 from .serializers import DeviceCommandSerializer, DeviceSerializer
 
 
@@ -17,7 +19,14 @@ class DeviceListView(generics.ListAPIView):
     serializer_class = DeviceSerializer
 
     def get_queryset(self):
-        return Device.objects.filter(provider_link__tenant=self.request.user.tenant)
+        raw_last_sync = self.request.query_params.get("last_sync")
+        last_sync = None
+        if raw_last_sync:
+            try:
+                last_sync = parse_last_sync(raw_last_sync)
+            except ValueError as exc:
+                raise ValidationError({"last_sync": str(exc)}) from exc
+        return devices_for_tenant(self.request.user.tenant_id, last_sync)
 
 
 class DeviceCommandView(APIView):

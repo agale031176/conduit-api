@@ -17,6 +17,9 @@ class Device(models.Model):
     is_on = models.BooleanField(default=False)
     last_synced_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    # Changes are detected by this timestamp, so writers that use
+    # save(update_fields=...) must include "updated_at".
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["name", "id"]

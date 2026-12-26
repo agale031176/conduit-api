@@ -7,6 +7,7 @@ from apps.connectors.models import DeadLetter
 from apps.connectors.tuya.client import TuyaClient
 from apps.connectors.tuya.errors import TuyaError
 from apps.devices.models import Device
+from apps.devices.realtime import publish_device_state
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,7 @@ def sync_devices(link, client=None):
                     "last_synced_at": timezone.now(),
                 },
             )
+            publish_device_state(device)
             synced.append(device)
         return synced
     except TuyaError as exc:
@@ -126,5 +128,6 @@ def set_switch_state(device, on, client=None):
     )
     device.is_on = bool(state) if state is not None else bool(on)
     device.last_synced_at = timezone.now()
-    device.save(update_fields=["is_on", "last_synced_at"])
+    device.save(update_fields=["is_on", "last_synced_at", "updated_at"])
+    publish_device_state(device)
     return device

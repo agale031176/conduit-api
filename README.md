@@ -110,6 +110,28 @@ supports switch on/off only.
 
 Tests mock Tuya HTTP calls and need no live credentials.
 
+## Real-time device state
+
+Device state changes are pushed over a WebSocket. Changes are published to the
+tenant's group, so a client only receives its own tenant's devices.
+
+- Connect to `ws://<host>/ws/devices/?token=<access token>`. The access token is
+  passed in the query string because browsers cannot set an `Authorization`
+  header on a WebSocket handshake. Unauthenticated connections are closed with
+  code 4401.
+- Pass `last_sync=<ISO 8601 timestamp>` to receive a `devices.snapshot` message
+  first, containing devices changed since that time plus a `server_time` value
+  to use as the next `last_sync`. URL-encode `+` as `%2B` in timestamp offsets.
+  An invalid value closes the connection with code 4400.
+- Live changes arrive as `{"type": "device.state", "device": {...}}`.
+- `GET /api/devices/?last_sync=<ISO 8601 timestamp>` returns the same changed
+  devices over HTTP.
+
+The channel layer uses Redis at `CHANNEL_REDIS_URL` (default
+`redis://localhost:6379/2`). Tests use an in-memory layer and need no Redis.
+Run the server with `python manage.py runserver`, which serves WebSockets via
+`daphne`.
+
 ## Tests
 
 Tests use an in-memory SQLite database:
