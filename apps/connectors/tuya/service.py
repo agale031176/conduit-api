@@ -1,4 +1,6 @@
 import logging
+import time
+import uuid
 from datetime import timedelta
 
 from django.core.cache import caches
@@ -7,7 +9,11 @@ from django.utils import timezone
 
 from apps.connectors.models import DeadLetter
 from apps.connectors.tuya.client import TuyaClient
-from apps.connectors.tuya.errors import TokenLockUnavailable, TuyaError
+from apps.connectors.tuya.errors import (
+    TokenLockUnavailable,
+    TokenRefreshInProgress,
+    TuyaError,
+)
 from apps.devices.models import Device
 from apps.devices.realtime import publish_device_state
 
@@ -15,8 +21,16 @@ logger = logging.getLogger(__name__)
 
 SWITCH_CATEGORIES = {"kg", "cz"}
 TOKEN_REFRESH_MARGIN = timedelta(seconds=60)
+TOKEN_FIELDS = [
+    "access_token_encrypted",
+    "refresh_token_encrypted",
+    "access_token_expires_at",
+]
 TOKEN_LOCK_TIMEOUT_SECONDS = 30
 TOKEN_LOCK_RETRY_AFTER_SECONDS = 5
+# Bounded wait for another worker's refresh: about 25 seconds at 0.1s per poll.
+TOKEN_WAIT_POLLS = 250
+TOKEN_WAIT_INTERVAL_SECONDS = 0.1
 
 # Delete the lock only if it still holds our owner token, atomically.
 RELEASE_LOCK_SCRIPT = (
@@ -78,26 +92,49 @@ def _record_dead_letter(link, operation, target, payload, exc):
     )
 
 
+def _token_is_fresh(link):
+    return link.access_token_expires_at - timezone.now() > TOKEN_REFRESH_MARGIN
+
+
+def _wait_for_refresh(link):
+    """Wait for the lock holder to store a fresh token, bounded by poll count."""
+    for _ in range(TOKEN_WAIT_POLLS):
+        time.sleep(TOKEN_WAIT_INTERVAL_SECONDS)
+        link.refresh_from_db(fields=TOKEN_FIELDS)
+        if _token_is_fresh(link):
+            return link.get_access_token()
+    raise TokenRefreshInProgress(
+        "Token refresh is already in progress; retry shortly.",
+        retry_after=TOKEN_LOCK_RETRY_AFTER_SECONDS,
+    )
+
+
 def valid_access_token(link, client=None):
-    client = client or TuyaClient()
-    if link.access_token_expires_at - timezone.now() > TOKEN_REFRESH_MARGIN:
+    if _token_is_fresh(link):
         return link.get_access_token()
 
-    result = client.refresh_token(link.get_refresh_token())
-    link.set_tokens(
-        access_token=result["access_token"],
-        refresh_token=result["refresh_token"],
-        expires_at=timezone.now() + timedelta(seconds=result["expire_time"]),
-    )
-    link.save(
-        update_fields=[
-            "access_token_encrypted",
-            "refresh_token_encrypted",
-            "access_token_expires_at",
-            "updated_at",
-        ]
-    )
-    return link.get_access_token()
+    client = client or TuyaClient()
+    key = _lock_key(link)
+    owner = uuid.uuid4().hex
+    if not _acquire_lock(link, key, owner):
+        return _wait_for_refresh(link)
+
+    try:
+        # Another worker may have refreshed while we waited for the lock.
+        link.refresh_from_db(fields=TOKEN_FIELDS)
+        if _token_is_fresh(link):
+            return link.get_access_token()
+
+        result = client.refresh_token(link.get_refresh_token())
+        link.set_tokens(
+            access_token=result["access_token"],
+            refresh_token=result["refresh_token"],
+            expires_at=timezone.now() + timedelta(seconds=result["expire_time"]),
+        )
+        link.save(update_fields=[*TOKEN_FIELDS, "updated_at"])
+        return link.get_access_token()
+    finally:
+        _release_lock(link, key, owner)
 
 
 def _switch_code(status_list):
