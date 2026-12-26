@@ -191,6 +191,59 @@ def test_websocket_last_sync_catch_up_sends_devices_changed_since():
     async_to_sync(scenario)()
 
 
+async def reconnect_with_last_sync(user, last_sync):
+    """Connect with last_sync, read the snapshot, then disconnect."""
+    communicator = make_communicator(
+        str(AccessToken.for_user(user)), {"last_sync": last_sync}
+    )
+    connected, _ = await communicator.connect()
+    assert connected
+    snapshot = await communicator.receive_json_from()
+    await communicator.disconnect()
+    assert snapshot["type"] == "devices.snapshot"
+    return snapshot
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reconnect_returns_changes_made_while_disconnected():
+    async def scenario():
+        user, device = await database_sync_to_async(create_tenant_with_device)(
+            "acme", "dev-1"
+        )
+        first = await reconnect_with_last_sync(
+            user, (timezone.now() - timedelta(hours=1)).isoformat()
+        )
+        assert [d["external_id"] for d in first["devices"]] == ["dev-1"]
+
+        # The client is disconnected here, so the live push is not received.
+        await database_sync_to_async(set_switch_state)(
+            device, True, client=FakeTuyaClient()
+        )
+
+        second = await reconnect_with_last_sync(user, first["server_time"])
+        assert [d["external_id"] for d in second["devices"]] == ["dev-1"]
+        assert second["devices"][0]["is_on"] is True
+
+    async_to_sync(scenario)()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reconnect_with_latest_server_time_returns_no_devices():
+    async def scenario():
+        user, _ = await database_sync_to_async(create_tenant_with_device)(
+            "acme", "dev-1"
+        )
+        first = await reconnect_with_last_sync(
+            user, (timezone.now() - timedelta(hours=1)).isoformat()
+        )
+
+        second = await reconnect_with_last_sync(user, first["server_time"])
+        assert second["devices"] == []
+        assert second["server_time"]
+
+    async_to_sync(scenario)()
+
+
 @pytest.mark.django_db(transaction=True)
 def test_websocket_rejects_missing_token_and_invalid_last_sync():
     async def scenario():
