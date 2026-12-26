@@ -164,6 +164,21 @@ def test_command_on_soft_deleted_device_returns_not_found():
 
 
 @pytest.mark.django_db
+def test_soft_delete_publishes_deleted_state_to_tenant_group():
+    user, device = create_tenant_with_device("acme", "dev-1")
+    layer = get_channel_layer()
+    channel = async_to_sync(layer.new_channel)()
+    async_to_sync(layer.group_add)(tenant_group_name(user.tenant_id), channel)
+
+    soft_delete_device(device)
+
+    message = async_to_sync(layer.receive)(channel)
+    assert message["type"] == "device.state"
+    assert message["device"]["id"] == device.id
+    assert message["device"]["deleted"] is True
+
+
+@pytest.mark.django_db
 def test_device_list_rejects_invalid_last_sync():
     user, _ = create_tenant_with_device("acme", "dev-1")
     api_client = APIClient()
