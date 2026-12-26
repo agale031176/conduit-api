@@ -1,6 +1,8 @@
 import logging
 from datetime import timedelta
 
+from django.core.cache import caches
+from django.core.cache.backends.redis import RedisCache, RedisSerializer
 from django.utils import timezone
 
 from apps.connectors.models import DeadLetter
@@ -13,6 +15,34 @@ logger = logging.getLogger(__name__)
 
 SWITCH_CATEGORIES = {"kg", "cz"}
 TOKEN_REFRESH_MARGIN = timedelta(seconds=60)
+TOKEN_LOCK_TIMEOUT_SECONDS = 30
+
+# Delete the lock only if it still holds our owner token, atomically.
+RELEASE_LOCK_SCRIPT = (
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+    "return redis.call('DEL', KEYS[1]) else return 0 end"
+)
+
+
+def _lock_key(link):
+    return f"tuya:token-refresh:{link.pk}"
+
+
+def _acquire(key, owner):
+    return caches["default"].add(key, owner, timeout=TOKEN_LOCK_TIMEOUT_SECONDS)
+
+
+def _release(key, owner):
+    backend = caches["default"]
+    if isinstance(backend, RedisCache):
+        raw_key = backend.make_and_validate_key(key)
+        # Private Django API: the raw client is needed for an atomic compare-and-delete.
+        client = backend._cache.get_client(key, write=True)
+        # Django pickles cached values, so the stored owner is the serialized form.
+        client.eval(RELEASE_LOCK_SCRIPT, 1, raw_key, RedisSerializer().dumps(owner))
+        return
+    if backend.get(key) == owner:
+        backend.delete(key)
 
 
 def _record_dead_letter(link, operation, target, payload, exc):
