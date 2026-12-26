@@ -37,6 +37,7 @@ class DeviceCommandView(APIView):
             Device.objects.select_related("provider_link", "provider_link__tenant"),
             pk=pk,
             provider_link__tenant=request.user.tenant,
+            deleted_at__isnull=True,
         )
         serializer = DeviceCommandSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)

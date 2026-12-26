@@ -17,7 +17,8 @@ class DeviceStateConsumer(AsyncJsonWebsocketConsumer):
 
     With ``?last_sync=<ISO 8601>`` the server first sends the devices changed
     since that time as a ``devices.snapshot`` message, including the
-    ``server_time`` to use as the next ``last_sync``.
+    ``server_time`` to use as the next ``last_sync``. Soft-deleted devices
+    in that snapshot have ``deleted`` set to true.
     """
 
     async def connect(self):

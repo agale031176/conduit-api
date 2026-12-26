@@ -18,8 +18,13 @@ def parse_last_sync(value):
 
 
 def devices_for_tenant(tenant_id, last_sync=None):
-    """Return a tenant's devices, optionally only those changed after last_sync."""
+    """Return a tenant's devices.
+
+    Without last_sync, only live devices are returned. With last_sync, the
+    devices changed after it are returned, including soft-deleted ones so
+    clients can remove them.
+    """
     queryset = Device.objects.filter(provider_link__tenant_id=tenant_id)
     if last_sync is not None:
-        queryset = queryset.filter(updated_at__gt=last_sync)
-    return queryset
+        return queryset.filter(updated_at__gt=last_sync)
+    return queryset.filter(deleted_at__isnull=True)

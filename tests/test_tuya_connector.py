@@ -17,6 +17,7 @@ from apps.connectors.models import DeadLetter
 from apps.connectors.providers import DEVICE_PROVIDERS
 from apps.connectors.tuya import client as tuya_client
 from apps.devices.models import Device
+from apps.devices.services import soft_delete_device
 from apps.integrations.models import ProviderLink
 from apps.integrations.oauth import build_state
 
@@ -206,6 +207,23 @@ def test_failed_readback_after_accepted_command_is_not_dead_lettered(
     assert response.status_code == 200
     assert response.json()["is_on"] is True
     assert not DeadLetter.objects.exists()
+
+
+def test_sync_restores_soft_deleted_device_still_listed_by_tuya(
+    auth_client, link, switch_device, tuya_calls
+):
+    soft_delete_device(switch_device)
+    tuya_calls.routes[("GET", "/v1.0/users/uid-1/devices")] = ok(
+        [{"id": "dev-1", "name": "Lamp", "category": "cz", "online": True}]
+    )
+    tuya_calls.routes[("GET", "/v1.0/devices/dev-1/status")] = ok(
+        [{"code": "switch_1", "value": True}]
+    )
+
+    auth_client.post(SYNC_URL)
+
+    switch_device.refresh_from_db()
+    assert switch_device.deleted_at is None
 
 
 def test_command_returns_resulting_state(auth_client, switch_device, tuya_calls):

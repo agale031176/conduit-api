@@ -121,6 +121,49 @@ def test_soft_delete_keeps_row_and_bumps_updated_at():
 
 
 @pytest.mark.django_db
+def test_device_list_excludes_soft_deleted_devices():
+    user, link = create_tenant("acme")
+    add_device(link, "dev-live")
+    soft_delete_device(add_device(link, "dev-gone"))
+    api_client = APIClient()
+    api_client.force_authenticate(user)
+
+    response = api_client.get(DEVICES_URL)
+
+    assert [d["external_id"] for d in response.json()] == ["dev-live"]
+
+
+@pytest.mark.django_db
+def test_device_list_last_sync_includes_soft_deleted_devices_flagged():
+    user, link = create_tenant("acme")
+    gone = add_device(link, "dev-gone")
+    cutoff = timezone.now()
+    soft_delete_device(gone)
+    api_client = APIClient()
+    api_client.force_authenticate(user)
+
+    response = api_client.get(DEVICES_URL, {"last_sync": cutoff.isoformat()})
+
+    assert [(d["external_id"], d["deleted"]) for d in response.json()] == [
+        ("dev-gone", True)
+    ]
+
+
+@pytest.mark.django_db
+def test_command_on_soft_deleted_device_returns_not_found():
+    user, device = create_tenant_with_device("acme", "dev-1")
+    soft_delete_device(device)
+    api_client = APIClient()
+    api_client.force_authenticate(user)
+
+    response = api_client.post(
+        f"{DEVICES_URL}{device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.django_db
 def test_device_list_rejects_invalid_last_sync():
     user, _ = create_tenant_with_device("acme", "dev-1")
     api_client = APIClient()

@@ -84,6 +84,8 @@ def sync_devices(link, client=None):
                     "is_online": bool(raw.get("online", False)),
                     "is_on": bool(is_on) if is_on is not None else None,
                     "last_synced_at": timezone.now(),
+                    # A device Tuya still lists is live again.
+                    "deleted_at": None,
                 },
             )
             publish_device_state(device)
