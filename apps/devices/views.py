@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 from apps.connectors.api import provider_error_response
 from apps.connectors.errors import ProviderError
 from apps.connectors.providers import get_device_provider
+from apps.connectors.tuya.errors import TokenRefreshError
 
 from .models import Device
 from .queries import devices_for_tenant, parse_last_sync
@@ -44,6 +45,12 @@ class DeviceCommandView(APIView):
         try:
             provider = get_device_provider(device.provider_link.provider)
             device = provider.set_switch_state(device, serializer.validated_data["on"])
+        except TokenRefreshError as exc:
+            return Response(
+                {"detail": "Device connection is busy. Try again shortly."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                headers={"Retry-After": str(exc.retry_after)},
+            )
         except ProviderError as exc:
             return provider_error_response(
                 exc, device.provider_link.get_provider_display()
