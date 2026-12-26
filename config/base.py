@@ -130,6 +130,19 @@ else:
         }
     }
 
+# The default cache is shared across processes so token refresh locks are
+# single-flight. Tests use in-memory caching and need no Redis server.
+REDIS_CACHE_URL = env("REDIS_CACHE_URL", default="redis://localhost:6379/3")
+if TESTING:
+    CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": REDIS_CACHE_URL,
+        }
+    }
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
