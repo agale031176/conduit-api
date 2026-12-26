@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from apps.connectors.models import DeadLetter
 from apps.connectors.tuya.client import TuyaClient
-from apps.connectors.tuya.errors import TuyaError
+from apps.connectors.tuya.errors import TokenLockUnavailable, TuyaError
 from apps.devices.models import Device
 from apps.devices.realtime import publish_device_state
 
@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 SWITCH_CATEGORIES = {"kg", "cz"}
 TOKEN_REFRESH_MARGIN = timedelta(seconds=60)
 TOKEN_LOCK_TIMEOUT_SECONDS = 30
+TOKEN_LOCK_RETRY_AFTER_SECONDS = 5
 
 # Delete the lock only if it still holds our owner token, atomically.
 RELEASE_LOCK_SCRIPT = (
@@ -43,6 +44,26 @@ def _release(key, owner):
         return
     if backend.get(key) == owner:
         backend.delete(key)
+
+
+def _acquire_lock(link, key, owner):
+    try:
+        return _acquire(key, owner)
+    except Exception as exc:
+        logger.exception("Token refresh lock unavailable for link %s", link.pk)
+        raise TokenLockUnavailable(
+            "Token refresh coordination is unavailable; retry later.",
+            retry_after=TOKEN_LOCK_RETRY_AFTER_SECONDS,
+        ) from exc
+
+
+def _release_lock(link, key, owner):
+    # The refresh already succeeded or failed; a release error must not mask it.
+    # The lock still expires after TOKEN_LOCK_TIMEOUT_SECONDS.
+    try:
+        _release(key, owner)
+    except Exception:
+        logger.exception("Failed to release token refresh lock for link %s", link.pk)
 
 
 def _record_dead_letter(link, operation, target, payload, exc):
