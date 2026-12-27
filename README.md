@@ -76,9 +76,10 @@ endpoints (`me` and `logout`):
 The defaults are a 15-minute access token, a one-day refresh token, and five
 login attempts per minute per IP. Override these using
 `JWT_ACCESS_TOKEN_LIFETIME_MINUTES`, `JWT_REFRESH_TOKEN_LIFETIME_DAYS`, and
-`LOGIN_THROTTLE_RATE` respectively. The default local-memory cache makes the
-login throttle per process; configure a shared cache for multi-process
-deployments. DRF throttling is approximate and is not a substitute for
+`JWT_ACCESS_TOKEN_LIFETIME_MINUTES`, `JWT_REFRESH_TOKEN_LIFETIME_DAYS`, and
+`LOGIN_THROTTLE_RATE` respectively. The default cache is Redis (`REDIS_CACHE_URL`, default `redis://localhost:6379/3`),
+so the login throttle is shared across processes. Tests use an in-memory cache
+and need no Redis server. DRF throttling is approximate and is not a substitute for
 dedicated brute-force protection. Run migrations after installing dependencies
 to create the refresh-token blacklist tables.
 
@@ -90,6 +91,16 @@ Access and refresh tokens are Fernet-encrypted before they are stored in
 `ProviderLink`. Tuya requests are retried inline (`TUYA_MAX_ATTEMPTS` attempts
 with exponential backoff) for timeouts, network errors, and 5xx responses.
 Permanent failures and exhausted retries are written to the `DeadLetter` table.
+
+Token refreshes are single-flight per link. A worker takes a Redis lock
+(`tuya:token-refresh:<link id>`, 30 second TTL) before calling Tuya's refresh
+endpoint, so concurrent workers cannot invalidate the refresh token. Other
+workers wait up to about 25 seconds for the new token. If it does not arrive,
+or the lock store is unreachable, device commands return HTTP 503 with a
+`Retry-After` header. These responses are not dead-lettered. Keep
+`TUYA_REQUEST_TIMEOUT_SECONDS` small enough that a worst-case refresh
+(`TUYA_MAX_ATTEMPTS` x timeout plus backoff) finishes well inside the 30 second
+lock TTL; the default of 5 seconds gives about 16.5 seconds.
 
 - `GET /api/integrations/tuya/authorize/` returns the Tuya `authorize_url`
   with a signed `state` that identifies the tenant.
