@@ -1,5 +1,7 @@
 import json
 import random
+import threading
+import time
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -8,6 +10,8 @@ import requests
 from cryptography.fernet import Fernet
 from django.contrib.auth import get_user_model
 from django.core import signing
+from django.core.cache import caches
+from django.db import connection
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -16,6 +20,12 @@ from apps.connectors.errors import ProviderAuthenticationError, ProviderError
 from apps.connectors.models import DeadLetter
 from apps.connectors.providers import DEVICE_PROVIDERS
 from apps.connectors.tuya import client as tuya_client
+from apps.connectors.tuya import service
+from apps.connectors.tuya.errors import (
+    TokenLockUnavailable,
+    TokenRefreshInProgress,
+    TuyaServerError,
+)
 from apps.devices.models import Device
 from apps.devices.services import soft_delete_device
 from apps.integrations.models import ProviderLink
@@ -447,3 +457,150 @@ def test_commands_end_terminal_under_vendor_failures(
     assert vendor.calls > command_count
     assert switch_device.is_on == last_successful_on
     assert vendor.switch_on == last_successful_on
+
+
+REAL_SLEEP = time.sleep
+
+
+class FakeRefreshClient:
+    """Counts token refresh calls. Optionally sleeps to widen the race window."""
+
+    def __init__(self, delay=0.0):
+        self.delay = delay
+        self.calls = 0
+        self._count_lock = threading.Lock()
+
+    def refresh_token(self, refresh_token):
+        with self._count_lock:
+            self.calls += 1
+        if self.delay:
+            REAL_SLEEP(self.delay)
+        return {
+            "access_token": "access-2",
+            "refresh_token": "refresh-2",
+            "expire_time": 7200,
+        }
+
+
+def expire_link(link):
+    link.access_token_expires_at = timezone.now() - timedelta(minutes=1)
+    link.save(update_fields=["access_token_expires_at"])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_expired_refresh_calls_vendor_once(link, monkeypatch):
+    monkeypatch.setattr(service.time, "sleep", REAL_SLEEP)
+    expire_link(link)
+    client = FakeRefreshClient(delay=0.2)
+    results, errors = [], []
+
+    def worker():
+        try:
+            fresh = ProviderLink.objects.get(pk=link.pk)
+            results.append(service.valid_access_token(fresh, client))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert client.calls == 1
+    assert results == ["access-2"] * 5
+
+
+def test_lock_holder_reuses_token_refreshed_by_another_worker(link):
+    stale = ProviderLink.objects.get(pk=link.pk)
+    expire_link(stale)
+    fresh = ProviderLink.objects.get(pk=link.pk)
+    fresh.set_tokens(
+        access_token="access-from-peer",
+        refresh_token="refresh-from-peer",
+        expires_at=timezone.now() + timedelta(hours=1),
+    )
+    fresh.save()
+    client = FakeRefreshClient()
+
+    token = service.valid_access_token(stale, client)
+
+    assert token == "access-from-peer"
+    assert client.calls == 0
+
+
+def test_lock_is_released_after_refresh_error(link):
+    expire_link(link)
+    key = service._lock_key(link)
+
+    class FailingClient:
+        def refresh_token(self, refresh_token):
+            raise TuyaServerError("boom", status_code=500)
+
+    with pytest.raises(TuyaServerError):
+        service.valid_access_token(link, FailingClient())
+    assert caches["default"].get(key) is None
+
+    client = FakeRefreshClient()
+    assert service.valid_access_token(link, client) == "access-2"
+    assert client.calls == 1
+
+
+def test_release_does_not_delete_lock_owned_by_another_token(link):
+    key = service._lock_key(link)
+    caches["default"].add(key, "other-owner", timeout=30)
+
+    service._release(key, "my-owner")
+
+    assert caches["default"].get(key) == "other-owner"
+    caches["default"].delete(key)
+
+
+def test_lock_store_failure_raises_without_vendor_call(link, monkeypatch):
+    expire_link(link)
+
+    def unavailable(key, owner):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(service, "_acquire", unavailable)
+    client = FakeRefreshClient()
+
+    with pytest.raises(TokenLockUnavailable):
+        service.valid_access_token(link, client)
+    assert client.calls == 0
+
+
+def test_waiter_timeout_raises_retryable_error(link):
+    expire_link(link)
+    key = service._lock_key(link)
+    caches["default"].add(key, "stuck-owner", timeout=30)
+    client = FakeRefreshClient()
+
+    try:
+        with pytest.raises(TokenRefreshInProgress) as excinfo:
+            service.valid_access_token(link, client)
+    finally:
+        caches["default"].delete(key)
+
+    assert excinfo.value.retry_after > 0
+    assert client.calls == 0
+
+
+def test_busy_token_refresh_returns_503_without_dead_letter(
+    auth_client, switch_device, monkeypatch
+):
+    def busy(link, client=None):
+        raise TokenRefreshInProgress("busy", retry_after=5)
+
+    monkeypatch.setattr(service, "valid_access_token", busy)
+
+    response = auth_client.post(
+        f"{DEVICES_URL}{switch_device.pk}/command/", {"on": True}, format="json"
+    )
+
+    assert response.status_code == 503
+    assert response["Retry-After"] == "5"
+    assert not DeadLetter.objects.exists()
