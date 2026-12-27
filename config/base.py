@@ -212,7 +212,9 @@ TUYA_CLIENT_SECRET = env("TUYA_CLIENT_SECRET", default="")
 TUYA_API_BASE_URL = env("TUYA_API_BASE_URL", default="https://openapi.tuyaeu.com")
 TUYA_AUTHORIZE_URL = env("TUYA_AUTHORIZE_URL", default="")
 TUYA_OAUTH_REDIRECT_URI = env("TUYA_OAUTH_REDIRECT_URI", default="")
-TUYA_REQUEST_TIMEOUT_SECONDS = env.float("TUYA_REQUEST_TIMEOUT_SECONDS", default=10)
+# Worst-case refresh (attempts x timeout + backoff) must stay well under the
+# 30s token refresh lock TTL, or a second worker could refresh concurrently.
+TUYA_REQUEST_TIMEOUT_SECONDS = env.float("TUYA_REQUEST_TIMEOUT_SECONDS", default=5)
 TUYA_MAX_ATTEMPTS = env.int("TUYA_MAX_ATTEMPTS", default=3)
 
 SIMPLE_JWT = {
