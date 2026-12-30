@@ -88,7 +88,9 @@ to create the refresh-token blacklist tables.
 Tuya linking requires `CREDENTIAL_ENCRYPTION_KEY`, `TUYA_CLIENT_ID`,
 `TUYA_CLIENT_SECRET`, `TUYA_AUTHORIZE_URL`, and `TUYA_OAUTH_REDIRECT_URI`.
 Access and refresh tokens are Fernet-encrypted before they are stored in
-`ProviderLink`. Tuya requests are retried inline (`TUYA_MAX_ATTEMPTS` attempts
+`ProviderLink`. Generate `CREDENTIAL_ENCRYPTION_KEY` with
+`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
+and never commit it. Losing the key makes stored tokens unreadable. Tuya requests are retried inline (`TUYA_MAX_ATTEMPTS` attempts
 with exponential backoff) for timeouts, network errors, and 5xx responses.
 Permanent failures and exhausted retries are written to the `DeadLetter` table.
 
